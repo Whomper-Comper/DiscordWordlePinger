@@ -1,0 +1,11 @@
+services:
+  wordle-pinger:
+    build: .
+    container_name: discord-wordle-pinger
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DB_PATH=/app/data/wordle-pinger.db
+    volumes:
+      - ./data:/app/data
