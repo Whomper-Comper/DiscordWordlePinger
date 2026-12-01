@@ -6,7 +6,11 @@ import { commands } from './commands/index.js';
 /**
  * Registers slash commands either to a specific guild (if `GUILD_ID` is set) or globally.
  */
-export async function deployCommands(config = loadConfig({ requireDiscord: true })) {
+export async function deployCommands(config = loadConfig({ requireDiscord: true, requireClientId: true })) {
+  if (!config.clientId) {
+    throw new Error('Missing CLIENT_ID for REST command deployment.');
+  }
+
   const rest = new REST().setToken(config.discordToken);
   const body = commands.map((cmd) => cmd.data.toJSON());
 

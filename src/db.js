@@ -1,14 +1,47 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+
+const require = createRequire(import.meta.url);
+
+function loadDatabaseSync() {
+  try {
+    const mod = require('node:sqlite');
+    return mod.DatabaseSync ?? null;
+  } catch {
+    return null;
+  }
+}
 
 /**
- * Creates and initializes the SQLite persistence layer using Node's built-in `node:sqlite`.
+ * Creates a persistent SQLite database using `node:sqlite`, or falls back to
+ * an atomic JSON file store on Node versions where `node:sqlite` is unavailable (<22.13).
  */
-export function createDatabase(dbPath) {
+export function createDatabase(dbPath, { forceJson = false, logger = console } = {}) {
+  const DatabaseSync = forceJson ? null : loadDatabaseSync();
+  if (DatabaseSync) {
+    return createSqliteDatabase(dbPath, DatabaseSync);
+  }
+
+  const jsonPath =
+    dbPath === ':memory:'
+      ? ':memory:'
+      : dbPath.endsWith('.json')
+        ? dbPath
+        : `${dbPath}.json`;
+
+  if (!forceJson) {
+    logger.warn(
+      `[db] Built-in node:sqlite unavailable on Node ${process.version}; using atomic JSON persistence at ${jsonPath}.`
+    );
+  }
+
+  return createJsonDatabase(jsonPath);
+}
+
+function createSqliteDatabase(dbPath, DatabaseSync) {
   if (dbPath !== ':memory:') {
-    const dir = path.dirname(dbPath);
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   }
 
   const db = new DatabaseSync(dbPath);
@@ -144,6 +177,8 @@ export function createDatabase(dbPath) {
   }
 
   return {
+    backend: 'sqlite',
+
     setGuildChannel(guildId, channelId, updatedBy) {
       const nowIso = new Date().toISOString();
       stmts.upsertGuildChannel.run(guildId, channelId, updatedBy, nowIso);
@@ -265,5 +300,203 @@ export function createDatabase(dbPath) {
     close() {
       db.close();
     },
+  };
+}
+
+function createJsonDatabase(jsonPath) {
+  const isMemory = jsonPath === ':memory:';
+  let state = {
+    nextId: 1,
+    guildSettings: {},
+    userSchedules: {},
+  };
+
+  if (!isMemory) {
+    fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
+    if (fs.existsSync(jsonPath)) {
+      const raw = fs.readFileSync(jsonPath, 'utf8');
+      if (raw.trim()) {
+        const parsed = JSON.parse(raw);
+        state = {
+          nextId: parsed.nextId ?? 1,
+          guildSettings: parsed.guildSettings ?? {},
+          userSchedules: parsed.userSchedules ?? {},
+        };
+      }
+    }
+  }
+
+  function persist() {
+    if (isMemory) {
+      return;
+    }
+    const tmpPath = `${jsonPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmpPath, jsonPath);
+  }
+
+  function scheduleKey(guildId, userId) {
+    return `${guildId}:${userId}`;
+  }
+
+  function cloneSchedule(entry) {
+    return {
+      ...entry,
+      times: entry.times.map((t) => ({ ...t })),
+    };
+  }
+
+  return {
+    backend: 'json',
+
+    setGuildChannel(guildId, channelId, updatedBy) {
+      const record = {
+        guild_id: guildId,
+        channel_id: channelId,
+        updated_by: updatedBy,
+        updated_at: new Date().toISOString(),
+      };
+      state.guildSettings[guildId] = record;
+      persist();
+      return { ...record };
+    },
+
+    getGuildChannel(guildId) {
+      const record = state.guildSettings[guildId];
+      return record ? { ...record } : null;
+    },
+
+    upsertUserSchedule(guildId, userId, tzSpec, times) {
+      const key = scheduleKey(guildId, userId);
+      const existing = state.userSchedules[key];
+      const sameTimezone = existing && existing.timezone_label === tzSpec.label;
+
+      const preservedSentMap = new Map();
+      if (sameTimezone) {
+        for (const t of existing.times) {
+          preservedSentMap.set(t.time_hhmm, t.last_sent_local_date);
+        }
+      }
+
+      const nextEntry = {
+        guild_id: guildId,
+        user_id: userId,
+        timezone_type: tzSpec.type,
+        timezone_label: tzSpec.label,
+        offset_minutes: tzSpec.offsetMinutes,
+        updated_at: new Date().toISOString(),
+        times: times.map((timeHhmm) => ({
+          id: state.nextId++,
+          time_hhmm: timeHhmm,
+          last_sent_local_date: preservedSentMap.get(timeHhmm) ?? null,
+        })),
+      };
+
+      state.userSchedules[key] = nextEntry;
+      persist();
+      return cloneSchedule(nextEntry);
+    },
+
+    getUserSchedule(guildId, userId) {
+      const entry = state.userSchedules[scheduleKey(guildId, userId)];
+      return entry ? cloneSchedule(entry) : null;
+    },
+
+    getGuildSchedules(guildId) {
+      return Object.values(state.userSchedules)
+        .filter((entry) => entry.guild_id === guildId)
+        .sort((a, b) => a.user_id.localeCompare(b.user_id))
+        .map(cloneSchedule);
+    },
+
+    removeUserTimes(guildId, userId, timesToRemove) {
+      const key = scheduleKey(guildId, userId);
+      const entry = state.userSchedules[key];
+      if (!entry || entry.times.length === 0) {
+        return { hadSchedule: false, removedTimes: [], remainingTimes: [] };
+      }
+
+      const removeSet = new Set(timesToRemove);
+      const removedTimes = [];
+      const keptTimes = [];
+      for (const t of entry.times) {
+        if (removeSet.has(t.time_hhmm)) {
+          removedTimes.push(t.time_hhmm);
+        } else {
+          keptTimes.push(t);
+        }
+      }
+
+      if (keptTimes.length === 0) {
+        delete state.userSchedules[key];
+      } else {
+        entry.times = keptTimes;
+      }
+
+      persist();
+      return {
+        hadSchedule: true,
+        removedTimes,
+        remainingTimes: keptTimes.map((t) => t.time_hhmm),
+      };
+    },
+
+    clearUserSchedule(guildId, userId) {
+      const key = scheduleKey(guildId, userId);
+      const entry = state.userSchedules[key];
+      if (!entry) {
+        return { hadSchedule: false, removedTimes: [] };
+      }
+
+      const removedTimes = entry.times.map((t) => t.time_hhmm);
+      delete state.userSchedules[key];
+      persist();
+      return { hadSchedule: true, removedTimes };
+    },
+
+    getAllActiveSchedules() {
+      const rows = [];
+      for (const entry of Object.values(state.userSchedules)) {
+        const guildSetting = state.guildSettings[entry.guild_id];
+        if (!guildSetting) {
+          continue;
+        }
+        for (const t of entry.times) {
+          rows.push({
+            id: t.id,
+            guild_id: entry.guild_id,
+            user_id: entry.user_id,
+            time_hhmm: t.time_hhmm,
+            last_sent_local_date: t.last_sent_local_date,
+            timezone_type: entry.timezone_type,
+            timezone_label: entry.timezone_label,
+            offset_minutes: entry.offset_minutes,
+            channel_id: guildSetting.channel_id,
+          });
+        }
+      }
+      return rows.sort((a, b) =>
+        a.guild_id.localeCompare(b.guild_id) ||
+        a.user_id.localeCompare(b.user_id) ||
+        a.time_hhmm.localeCompare(b.time_hhmm)
+      );
+    },
+
+    markTimesSent(ids, localDate) {
+      if (!ids || ids.length === 0) {
+        return;
+      }
+      const idSet = new Set(ids);
+      for (const entry of Object.values(state.userSchedules)) {
+        for (const t of entry.times) {
+          if (idSet.has(t.id)) {
+            t.last_sent_local_date = localDate;
+          }
+        }
+      }
+      persist();
+    },
+
+    close() {},
   };
 }

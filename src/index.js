@@ -9,15 +9,6 @@ async function main() {
   const config = loadConfig({ requireDiscord: true });
   const db = createDatabase(config.dbPath);
 
-  if (config.autoDeployCommands) {
-    try {
-      const result = await deployCommands(config);
-      console.log(`[startup] Synced ${result.count} slash command(s) (${result.scope}: ${result.target}).`);
-    } catch (err) {
-      console.error('[startup] Failed to sync slash commands:', err);
-    }
-  }
-
   const client = new Client({
     intents: [GatewayIntentBits.Guilds],
   });
@@ -63,8 +54,41 @@ async function main() {
     }
   });
 
-  client.once(Events.ClientReady, (readyClient) => {
-    console.log(`[bot] Logged in as ${readyClient.user.tag} across ${readyClient.guilds.cache.size} guild(s).`);
+  client.once(Events.ClientReady, async (readyClient) => {
+    const appId = readyClient.application?.id || readyClient.user.id;
+    console.log(
+      `[bot] Logged in as ${readyClient.user.tag} (app ${appId}) across ${readyClient.guilds.cache.size} guild(s) [db=${db.backend}].`
+    );
+
+    if (config.clientId && config.clientId !== appId) {
+      console.warn(
+        `[startup] Warning: CLIENT_ID (${config.clientId}) does not match logged-in Application ID (${appId}); using ${appId}.`
+      );
+    }
+
+    if (config.autoDeployCommands) {
+      try {
+        const result = await deployCommands({
+          ...config,
+          clientId: appId,
+        });
+        console.log(
+          `[startup] Synced ${result.count} slash command(s) (${result.scope}: ${result.target}).`
+        );
+        if (result.scope === 'global') {
+          console.log(
+            '[startup] Tip: Global commands can take a few minutes to appear (press Ctrl+R in Discord, or set GUILD_ID in .env for instant sync).'
+          );
+        }
+      } catch (err) {
+        console.error('[startup] Failed to sync slash commands:', err);
+      }
+    }
+
+    console.log(
+      `[startup] Invite URL: https://discord.com/oauth2/authorize?client_id=${appId}&permissions=274877908992&scope=bot%20applications.commands`
+    );
+
     scheduler = startScheduler({
       db,
       client: readyClient,
